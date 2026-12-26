@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>K-means法 デモ</title>
+<style>
+  body {
+    font-family: "Hiragino Sans", "Noto Sans JP", sans-serif;
+    background: #f5f7fa; color: #222; margin: 0; padding: 24px;
+  }
+  .container {
+    max-width: 980px; margin: 0 auto; background: #fff;
+    padding: 24px 28px 32px; border-radius: 12px;
+    box-shadow: 0 4px 20px rgba(0,0,0,0.08);
+  }
+  h1 { margin-top: 0; font-size: 28px; }
+  .controls {
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+    margin-bottom: 16px; padding: 12px; background: #f0f4f8; border-radius: 8px;
+  }
+  .controls label { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+  button {
+    padding: 8px 14px; border: none; border-radius: 6px;
+    background: #2563eb; color: white; cursor: pointer; font-size: 14px;
+  }
+  button:hover { background: #1d4ed8; }
+  button.secondary { background: #64748b; }
+  button.secondary:hover { background: #475569; }
+  button.active { outline: 3px solid #f59e0b; background: #d97706; }
+  canvas {
+    width: 100%; height: auto; border: 1px solid #ddd;
+    border-radius: 8px; background: white; cursor: crosshair; display: block;
+  }
+  #status {
+    margin-top: 12px; padding: 10px 12px;
+    background: #fffbeb; border-left: 4px solid #f59e0b; border-radius: 4px;
+  }
+  #info { margin-top: 10px; font-family: monospace; font-size: 14px; }
+  .explanation { margin-top: 24px; line-height: 1.7; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>K-means法 デモ</h1>
+  <p>画面をクリックすると点を追加できます。初期中心を配置して、1ステップ実行・自動実行でクラスタリングを進められます。</p>
+
+  <div class="controls">
+    <label>K: <input type="range" id="kSlider" min="2" max="8" value="3"> <span id="kValue">3</span></label>
+    <label>点の数: <input type="range" id="numPoints" min="10" max="120" value="60"> <span id="numValue">60</span></label>
+    <label><input type="checkbox" id="showLines"> 中心への線を表示</label>
+  </div>
+
+  <div class="controls">
+    <button id="btnGenerateRandom">ランダム生成</button>
+    <button id="btnGenerateClusters">クラスタ生成</button>
+    <button id="btnClear" class="secondary">クリア</button>
+    <button id="btnInitRandom">初期中心をランダム配置</button>
+    <button id="btnInitManual" class="secondary">初期中心を手動配置</button>
+    <button id="btnStep">1ステップ実行</button>
+    <button id="btnAuto">自動実行</button>
+    <button id="btnReset" class="secondary">リセット</button>
+  </div>
+
+  <canvas id="canvas" width="900" height="550"></canvas>
+  <div id="status">準備完了</div>
+  <div id="info"></div>
+
+  <div class="explanation">
+    <h2>アルゴリズムの流れ</h2>
+    <ol>
+      <li>K 個の初期中心を配置する</li>
+      <li>各点を、最も近い中心に割り当てる</li>
+      <li>各クラスタの平均から新しい中心を計算する</li>
+      <li>中心が動かなくなるまで 2〜3 を繰り返す</li>
+    </ol>
+    <p>「初期中心を手動配置」で初めの場所を変えてみると、結果が変わることもあります。K-means法は初期値に影響されやすいのが特徴です。</p>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const W = canvas.width;
+const H = canvas.height;
+
+let points = [];       // {x, y}
+let assignments = [];  // 各点が属するクラスタ番号
+let centroids = [];    // {x, y}
+let K = 3;
+let iteration = 0;
+let inertia = null;
+let manualMode = false;
+let pendingCentroids = [];
+let autoTimer = null;
+let isRunning = false;
+let converged = false;
+
+const COLORS = ['#ef476f', '#118ab2', '#06d6a0', '#ffd166', '#9b5de5', '#f15bb5', '#00bbf9', '#fb5607'];
+
+function setStatus(msg) {
+  document.getElementById('status').textContent = msg;
+}
+
+function clamp(v, min, max) { return Math.min(max, Math.max(min, v)); }
+
+function randomNormal(mean, std) {
+  let u = 0;
+  while (u === 0) u = Math.random();
+  const v = Math.random();
+  return mean + std * Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, W, H);
+
+  // グリッド
+  ctx.strokeStyle = '#eef2f5';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 50; x < W; x += 50) { ctx.moveTo(x, 0); ctx.lineTo(x, H); }
+  for (let y = 50; y < H; y += 50) { ctx.moveTo(0, y); ctx.lineTo(W, y); }
+  ctx.stroke();
+
+  // 点から中心への線
+  const showLines = document.getElementById('showLines').checked;
+  if (showLines) {
+    ctx.globalAlpha = 0.25;
+    points.forEach((p, i) => {
+      if (assignments[i] >= 0 && centroids[assignments[i]]) {
+        ctx.strokeStyle = COLORS[assignments[i] % COLORS.length];
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y);
+        ctx.lineTo(centroids[assignments[i]].x, centroids[assignments[i]].y);
+        ctx.stroke();
+      }
+    });
+    ctx.globalAlpha = 1;
+  }
+
+  // 点
+  points.forEach((p, i) => {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
+    ctx.fillStyle = assignments[i] >= 0 ? COLORS[assignments[i] % COLORS.length] : '#888';
+    ctx.fill();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  });
+
+  // 中心
+  const drawCentroids = (manualMode && pendingCentroids.length > 0) ? pendingCentroids : centroids;
+  drawCentroids.forEach((c, idx) => {
+    ctx.save();
+    ctx.translate(c.x, c.y);
+    ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = COLORS[idx % COLORS.length];
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.rect(-11, -11, 22, 22);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = '#111';
+    ctx.font = 'bold 13px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('C' + (idx + 1), c.x, c.y - 18);
+  });
+
+  document.getElementById('info').innerHTML =
+    `点の数: ${points.length} &nbsp;|&nbsp; K: ${K} &nbsp;|&nbsp; 反復回数: ${iteration} &nbsp;|&nbsp; イナーシャ: ${inertia === null ? '-' : inertia.toFixed(1)}` +
+    (converged ? ' &nbsp;|&nbsp; <b>収束済み</b>' : '');
+}
+
+function resetClustering() {
+  assignments = points.map(() => -1);
+  centroids = [];
+  iteration = 0;
+  inertia = null;
+  converged = false;
+  manualMode = false;
+  pendingCentroids = [];
+  document.getElementById('btnInitManual').classList.remove('active');
+}
+
+function generateRandom() {
+  stopAuto();
+  const n = parseInt(document.getElementById('numPoints').value);
+  points = Array.from({ length: n }, () => ({
+    x: 20 + Math.random() * (W - 40),
+    y: 20 + Math.random() * (H - 40)
+  }));
+  resetClustering();
+  setStatus(`${n} 個の点をランダムに生成しました。`);
+  draw();
+}
+
+function generateClusters() {
+  stopAuto();
+  const n = parseInt(document.getElementById('numPoints').value);
+  const minDist = K >= 6 ? 130 : 180;
+  let hidden = [];
+  let attempts = 0;
+  while (hidden.length < K && attempts < 200) {
+    attempts++;
+    const cx = 100 + Math.random() * (W - 200);
+    const cy = 100 + Math.random() * (H - 200);
+    if (hidden.every(h => Math.hypot(h.x - cx, h.y - cy) > minDist)) {
+      hidden.push({ x: cx, y: cy });
+    }
+  }
+  while (hidden.length < K) {
+    hidden.push({ x: Math.min(W - 100, 100 + hidden.length * 120), y: 150 });
+  }
+
+  points = [];
+  for (let i = 0; i < n; i++) {
+    const h = hidden[Math.floor(Math.random() * hidden.length)];
+    points.push({
+      x: clamp(randomNormal(h.x, 45), 10, W - 10),
+      y: clamp(randomNormal(h.y, 45), 10, H - 10)
+    });
+  }
+  resetClustering();
+  setStatus(`${n} 個の点を ${K} 個のクラスタっぽく生成しました。`);
+  draw();
+}
+
+function clearAll() {
+  stopAuto();
+  points = [];
+  assignments = [];
+  centroids = [];
+  iteration = 0;
+  inertia = null;
+  converged = false;
+  manualMode = false;
+  pendingCentroids = [];
+  setStatus('クリアしました。');
+  draw();
+}
+
+function initCentroidsRandom() {
+  stopAuto();
+  if (points.length < K) {
+    setStatus('点が K より少ないため、初期中心を配置できません。まず点を生成してください。');
+    return;
+  }
+  const indices = new Set();
+  while (indices.size < K) indices.add(Math.floor(Math.random() * points.length));
+  centroids = [...indices].map(i => ({ x: points[i].x, y: points[i].y }));
+  assignments = points.map(() => -1);
+  iteration = 0;
+  inertia = null;
+  converged = false;
+  manualMode = false;
+  pendingCentroids = [];
+  document.getElementById('btnInitManual').classList.remove('active');
+  setStatus(`初期中心を ${K} 個ランダムに配置しました。「1ステップ実行」または「自動実行」を押してください。`);
+  draw();
+}
+
+function step() {
+  if (centroids.length !== K) {
+    setStatus('先に「初期中心をランダム配置」するか、手動で配置してください。');
+    return;
+  }
+  if (points.length === 0) {
+    setStatus('点がありません。');
+    return;
+  }
+
+  // 1. 割り当て
+  assignments = points.map(p => {
+    let bestIdx = 0, bestDist = Infinity;
+    centroids.forEach((c, idx) => {
+      const d = (p.x - c.x) ** 2 + (p.y - c.y) ** 2;
+      if (d < bestDist) { bestDist = d; bestIdx = idx; }
+    });
+    return bestIdx;
+  });
+
+  // 2. 中心の再計算
+  const sums = Array.from({ length: K }, () => ({ x: 0, y: 0, count: 0 }));
+  points.forEach((p, i) => {
+    const idx = assignments[i];
+    sums[idx].x += p.x;
+    sums[idx].y += p.y;
+    sums[idx].count++;
+  });
+
+  const newCentroids = sums.map((s, idx) =>
+    s.count > 0 ? { x: s.x / s.count, y: s.y / s.count } : centroids[idx]
+  );
+
+  let maxShift = 0;
+  newCentroids.forEach((nc, idx) => {
+    const shift = Math.hypot(nc.x - centroids[idx].x, nc.y - centroids[idx].y);
+    if (shift > maxShift) maxShift = shift;
+  });
+
+  centroids = newCentroids;
+  iteration++;
+
+  inertia = points.reduce((sum, p, i) => {
+    const c = centroids[assignments[i]];
+    return sum + (p.x - c.x) ** 2 + (p.y - c.y) ** 2;
+  }, 0);
+
+  if (maxShift < 0.001) {
+    converged = true;
+    stopAuto();
+    setStatus(`反復 ${iteration} 回目: 収束しました！中心の移動がほぼ止まりました。`);
+  } else {
+    converged = false;
+    setStatus(`反復 ${iteration} 回目: 各点に最も近い中心を割り当て、中心を再計算しました。`);
+  }
+  draw();
+}
+
+function startAuto() {
+  if (isRunning) { stopAuto(); return; }
+  if (centroids.length !== K) {
+    setStatus('先に初期中心を配置してください。');
+    return;
+  }
+  isRunning = true;
+  document.getElementById('btnAuto').textContent = '停止';
+  autoTimer = setInterval(() => {
+    step();
+    if (converged) stopAuto();
+  }, 700);
+}
+
+function stopAuto() {
+  if (autoTimer) clearInterval(autoTimer);
+  autoTimer = null;
+  isRunning = false;
+  const btn = document.getElementById('btnAuto');
+  if (btn) btn.textContent = '自動実行';
+}
+
+canvas.addEventListener('click', (e) => {
+  const rect = canvas.getBoundingClientRect();
+  const x = (e.clientX - rect.left) * (W / rect.width);
+  const y = (e.clientY - rect.top) * (H / rect.height);
+
+  if (manualMode) {
+    pendingCentroids.push({ x, y });
+    setStatus(`初期中心を配置中... ${pendingCentroids.length} / ${K} 個`);
+    if (pendingCentroids.length >= K) {
+      centroids = pendingCentroids;
+      pendingCentroids = [];
+      manualMode = false;
+      document.getElementById('btnInitManual').classList.remove('active');
+      assignments = points.map(() => -1);
+      iteration = 0;
+      inertia = null;
+      converged = false;
+      setStatus('初期中心の配置が完了しました。「1ステップ実行」または「自動実行」を押してください。');
+    }
+    draw();
+  } else {
+    points.push({ x, y });
+    assignments.push(-1);
+    setStatus('点を1つ追加しました。');
+    draw();
+  }
+});
+
+// イベント登録
+document.getElementById('btnGenerateRandom').addEventListener('click', generateRandom);
+document.getElementById('btnGenerateClusters').addEventListener('click', generateClusters);
+document.getElementById('btnClear').addEventListener('click', clearAll);
+document.getElementById('btnInitRandom').addEventListener('click', initCentroidsRandom);
+document.getElementById('btnInitManual').addEventListener('click', function() {
+  stopAuto();
+  manualMode = true;
+  pendingCentroids = [];
+  this.classList.add('active');
+  setStatus(`画面を ${K} 回クリックして初期中心を配置してください。`);
+  draw();
+});
+document.getElementById('btnStep').addEventListener('click', step);
+document.getElementById('btnAuto').addEventListener('click', startAuto);
+document.getElementById('btnReset').addEventListener('click', () => {
+  stopAuto();
+  resetClustering();
+  setStatus('中心と割り当てをリセットしました。点は残っています。');
+  draw();
+});
+document.getElementById('showLines').addEventListener('change', draw);
+
+document.getElementById('kSlider').addEventListener('input', (e) => {
+  K = parseInt(e.target.value);
+  document.getElementById('kValue').textContent = K;
+  if (centroids.length > 0 || manualMode) {
+    stopAuto();
+    resetClustering();
+    setStatus(`K を ${K} に変更しました。初期中心を再配置してください。`);
+    draw();
+  }
+});
+document.getElementById('numPoints').addEventListener('input', (e) => {
+  document.getElementById('numValue').textContent = e.target.value;
+});
+
+// 最初にサンプルを表示
+document.getElementById('numValue').textContent = document.getElementById('numPoints').value;
+generateClusters();
+initCentroidsRandom();
+</script>
+</body>
+</html>
